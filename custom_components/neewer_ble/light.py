@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import logging
 from typing import Any
 
+from homeassistant.components import bluetooth
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
@@ -14,13 +16,14 @@ from homeassistant.components.light import (
     LightEntity,
 )
 from homeassistant.const import CONF_ADDRESS, CONF_NAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 
 from . import NeewerBLEConfigEntry
-from .const import DOMAIN
+from .const import DOMAIN, REACHABLE_GRACE
 from .neewer_device import NeewerLightDevice
 
 _LOGGER = logging.getLogger(__name__)
@@ -63,6 +66,9 @@ class NeewerBLELight(LightEntity):
         self._entry = entry
         self._command_lock = asyncio.Lock()
         self._command_generation = 0
+        self._pending: dict[str, Any] = {}
+        self._heard = False  # heard on Bluetooth lately; set when the entity is added
+        self._cancel_grace: CALLBACK_TYPE | None = None
 
         # Entity attributes
         self._attr_unique_id = device.address.replace(":", "_").lower()
@@ -87,6 +93,75 @@ class NeewerBLELight(LightEntity):
             manufacturer="Neewer",
             model=device.model_name,
         )
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the light's advertisements and its connection."""
+        await super().async_added_to_hass()
+        address = self._device.address
+        self._heard = bluetooth.async_address_present(
+            self.hass, address, connectable=True
+        )
+        self.async_on_remove(self._device.add_listener(self._handle_connection_change))
+        self.async_on_remove(self._stop_grace_timer)
+        self.async_on_remove(
+            bluetooth.async_register_callback(
+                self.hass,
+                self._handle_advertisement,
+                {"address": address, "connectable": True},
+                bluetooth.BluetoothScanningMode.PASSIVE,
+            )
+        )
+        self.async_on_remove(
+            bluetooth.async_track_unavailable(
+                self.hass, self._handle_unavailable, address, connectable=True
+            )
+        )
+
+    @callback
+    def _stop_grace_timer(self) -> None:
+        """Cancel the pending availability check."""
+        if self._cancel_grace is not None:
+            self._cancel_grace()
+            self._cancel_grace = None
+
+    @callback
+    def _handle_connection_change(self) -> None:
+        """Update availability when the connection opens or closes."""
+        self._stop_grace_timer()
+        if not self._device.is_connected:
+            # Check again when the light had time to start advertising.
+            self._cancel_grace = async_call_later(
+                self.hass, REACHABLE_GRACE + 1, self._handle_grace_over
+            )
+        self.async_write_ha_state()
+
+    @callback
+    def _handle_grace_over(self, _now: datetime) -> None:
+        """Update availability some time after the connection closed."""
+        self._cancel_grace = None
+        self.async_write_ha_state()
+
+    @callback
+    def _handle_advertisement(
+        self,
+        _service_info: bluetooth.BluetoothServiceInfoBleak,
+        _change: bluetooth.BluetoothChange,
+    ) -> None:
+        """Mark the light as available when it is heard."""
+        if not self._heard:
+            self._heard = True
+            self.async_write_ha_state()
+
+    @callback
+    def _handle_unavailable(
+        self, _service_info: bluetooth.BluetoothServiceInfoBleak
+    ) -> None:
+        """Handle a light that has not been heard for a while.
+
+        A connected light does not advertise, so this does not always mean it is gone.
+        """
+        self._heard = False
+        self.async_write_ha_state()
 
     @property
     def is_on(self) -> bool:
@@ -113,11 +188,21 @@ class NeewerBLELight(LightEntity):
 
     @property
     def available(self) -> bool:
-        """Return True because Bluetooth connections are made on demand."""
-        return True
+        """Return True if the light is connected or was heard on Bluetooth lately."""
+        return (
+            self._heard or self._device.is_connected or self._device.recently_reached
+        )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the light."""
+        # Collect what the waiting commands asked for, so that skipping an older one
+        # does not lose, for example, the color it set.
+        if ATTR_HS_COLOR in kwargs:
+            self._pending.pop(ATTR_COLOR_TEMP_KELVIN, None)
+        elif ATTR_COLOR_TEMP_KELVIN in kwargs:
+            self._pending.pop(ATTR_HS_COLOR, None)
+        self._pending.update(kwargs)
+
         self._command_generation += 1
         command_generation = self._command_generation
 
@@ -127,7 +212,8 @@ class NeewerBLELight(LightEntity):
                     "Skipping superseded command for %s", self._device.name
                 )
                 return
-            await self._async_turn_on(command_generation, **kwargs)
+            pending, self._pending = self._pending, {}
+            await self._async_turn_on(command_generation, **pending)
 
     async def _async_turn_on(
         self, command_generation: int, **kwargs: Any
@@ -189,6 +275,7 @@ class NeewerBLELight(LightEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the light."""
+        self._pending = {}
         self._command_generation += 1
         command_generation = self._command_generation
 
