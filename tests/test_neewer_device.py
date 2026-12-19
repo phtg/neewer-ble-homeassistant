@@ -137,6 +137,12 @@ def test_detects_beta_device_profiles() -> None:
         ("NW-20240075&B4270500", "AP150C", (2500, 10000), True, 1),
         ("NEEWER-AP150C-2", "AP150C", (2500, 10000), True, 1),
         ("NEEWER-RGB168", "RGB168", (2500, 8500), True, 2),
+        ("NW-20250031&A6770600", "MS150C", (2700, 6500), True, 1),
+        ("NW-20240073&34980400", "SL90 Pro", (2500, 10000), True, 1),
+        ("NW-20200015&00000000", "RGB1", (3200, 5600), True, 1),
+        ("NW-20240047&34980400", "TL120C", (2500, 10000), True, 2),
+        ("NEEWER-RGB450", "RGB450", (3200, 5600), True, 0),
+        ("NEEWER-RGB190", "RGB1", (3200, 5600), True, 0),
     )
 
     for name, model, cct_range, rgb, light_type in cases:
@@ -266,7 +272,7 @@ def test_infinity_protocol_power_commands() -> None:
     mac = _mac_bytes(device.address)
 
     expected_on = _with_checksum([0x78, 0x8D, 0x08, *mac, 0x81, 1])
-    expected_off = _with_checksum([0x78, 0x8D, 0x08, *mac, 0x81, 0])
+    expected_off = _with_checksum([0x78, 0x8D, 0x08, *mac, 0x81, 2])
 
     assert device._build_power_command(on=True) == expected_on
     assert device._build_power_command(on=False) == expected_off
@@ -284,3 +290,77 @@ async def test_rgb_failure_preserves_color_state() -> None:
     assert device.saturation == 100
     assert device.brightness == 100
     assert not device.is_on
+
+
+@pytest.mark.parametrize("mode", ["cct", "hs_turn_on", "set_rgb"])
+async def test_rgb1_powers_on_before_light_command(mode: str) -> None:
+    """RGB1 needs an Infinity power-on before every color or white command."""
+    device = NeewerLightDevice(_ble_device("NW-20200015&00000000"))
+    device._send_command = AsyncMock(return_value=True)
+
+    with patch(
+        "custom_components.neewer_ble.neewer_device.asyncio.sleep",
+        new=AsyncMock(),
+    ):
+        if mode == "cct":
+            assert await device.turn_on(brightness=30, color_temp_kelvin=5600)
+            expected = device._build_cct_command(30, 100)
+        elif mode == "hs_turn_on":
+            assert await device.turn_on(brightness=30, hue=120, saturation=100)
+            expected = device._build_hsi_command(120, 100, 30)
+        else:
+            assert await device.set_rgb(120, 100, 30)
+            expected = device._build_hsi_command(120, 100, 30)
+
+    power, command = device._send_command.await_args_list
+    assert power.args == (device._build_power_command(on=True),)
+    assert power.kwargs == {"keep_connected": True}
+    assert command.args == (expected,)
+    assert device.is_on
+
+
+async def test_rgb1_turns_off_with_infinity_power_command() -> None:
+    """Brightness 0 leaves RGB1 lit, so off must be the power command."""
+    device = NeewerLightDevice(_ble_device("NW-20200015&00000000"))
+    device._is_on = True
+    device._send_command = AsyncMock(return_value=True)
+
+    assert await device.turn_off()
+
+    mac = _mac_bytes(device.address)
+    device._send_command.assert_awaited_once_with(
+        _with_checksum([0x78, 0x8D, 0x08, *mac, 0x81, 2])
+    )
+    assert not device.is_on
+
+
+async def test_rgb1_failed_power_on_skips_light_command() -> None:
+    """A failed power-on must stop the sequence and preserve the state."""
+    device = NeewerLightDevice(_ble_device("NW-20200015&00000000"))
+    device._send_command = AsyncMock(return_value=False)
+
+    assert not await device.set_rgb(120, 100, 30)
+
+    device._send_command.assert_awaited_once()
+    assert not device.is_on
+
+
+async def test_other_infinity_lights_get_no_power_command() -> None:
+    """Infinity lights without the flag keep the single-command behavior."""
+    device = NeewerLightDevice(_ble_device("NW-20250031&A6770600"))
+    device._send_command = AsyncMock(return_value=True)
+
+    assert await device.turn_on(brightness=30, color_temp_kelvin=5600)
+    device._send_command.assert_awaited_once()
+
+
+def test_tl120c_packets_match_hardware_tested_layout() -> None:
+    """TL120C uses standard commands with a five-byte CCT payload and no MAC."""
+    device = NeewerLightDevice(_ble_device("NW-20240047&34980400"))
+
+    assert device._build_cct_command(60, 100) == _with_checksum(
+        [0x78, 0x87, 0x05, 60, 100, 50, 0, 0]
+    )
+    assert device._build_hsi_command(280, 75, 40) == _with_checksum(
+        [0x78, 0x86, 0x04, 24, 1, 75, 40]
+    )
