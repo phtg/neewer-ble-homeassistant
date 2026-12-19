@@ -8,10 +8,6 @@ NEEWER_SERVICE_UUID = "69400001-b5a3-f393-e0a9-e50e24dcca99"
 NEEWER_WRITE_CHARACTERISTIC_UUID = "69400002-b5a3-f393-e0a9-e50e24dcca99"
 NEEWER_NOTIFY_CHARACTERISTIC_UUID = "69400003-b5a3-f393-e0a9-e50e24dcca99"
 
-# Status query commands (per NeewerLite-Python)
-CMD_GET_POWER_STATUS = [0x78, 0x85, 0x00, 0xFD]  # Response type 2: [3]=1 ON, [3]=2 STANDBY
-CMD_GET_CHANNEL_STATUS = [0x78, 0x84, 0x00, 0xFC]  # Response type 1: current channel/mode
-
 # Supported light models with their specifications
 # Format based on NeewerLite-Python:
 #   "model_code": {
@@ -155,6 +151,8 @@ DEFAULT_COLOR_TEMP = 3200
 # Options flow config keys
 CONF_DEFAULT_BRIGHTNESS = "default_brightness"
 CONF_DEFAULT_COLOR_TEMP = "default_color_temp"
+CONF_DISCONNECT_AFTER = "disconnect_after"
+# Replaced by disconnect_after in 0.4.0-beta.6; still read from older entries.
 CONF_KEEP_CONNECTED = "keep_connected"
 
 # Color temperature conversion
@@ -165,3 +163,19 @@ MAX_MIREDS = 370  # ~2700K
 
 # Connection retry settings
 MAX_CONNECTION_RETRIES = 3
+
+# Give up connecting after this many seconds. One try through a Bluetooth proxy can
+# take 20 seconds, so this leaves room to try another proxy.
+CONNECT_TIMEOUT = 60.0
+
+# Seconds the Bluetooth connection stays open after the last command. Connecting takes
+# seconds, a command on an open connection milliseconds. 0 closes it after every command.
+DEFAULT_DISCONNECT_AFTER = 600
+MAX_DISCONNECT_AFTER = 86400
+
+# Seconds between two packets of one command
+PACKET_GAP = 0.05
+
+# Seconds a light still counts as reachable after its connection closed: it needs a
+# moment before it advertises again.
+REACHABLE_GRACE = 90.0

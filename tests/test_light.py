@@ -182,3 +182,70 @@ async def test_rapid_updates_skip_superseded_pending_commands() -> None:
 
     assert sent_brightness == [20, 80]
     assert entity.async_write_ha_state.call_count == 1
+
+
+async def _queue_behind_active_command(entity, device, *commands) -> None:
+    """Run commands while an earlier one is still being sent."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _turn_on(**_kwargs) -> bool:
+        if not started.is_set():
+            started.set()
+            await release.wait()
+        return True
+
+    device.turn_on.side_effect = _turn_on
+    tasks = [asyncio.create_task(entity.async_turn_on(**{ATTR_BRIGHTNESS: 51}))]
+    await started.wait()
+    for command in commands:
+        tasks.append(asyncio.create_task(command))
+        await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(*tasks)
+
+
+async def test_skipped_color_is_kept_for_the_next_command() -> None:
+    """A color that was still waiting must survive a later brightness change."""
+    entity, device = _entity()
+
+    await _queue_behind_active_command(
+        entity,
+        device,
+        entity.async_turn_on(**{ATTR_HS_COLOR: (120, 40)}),
+        entity.async_turn_on(**{ATTR_BRIGHTNESS: 204}),
+    )
+
+    device.set_rgb.assert_awaited_once_with(hue=120, saturation=40, brightness=80)
+    assert entity.color_mode is ColorMode.HS
+
+
+async def test_newer_temperature_replaces_waiting_color() -> None:
+    """The last chosen color mode should win."""
+    entity, device = _entity()
+
+    await _queue_behind_active_command(
+        entity,
+        device,
+        entity.async_turn_on(**{ATTR_HS_COLOR: (120, 40)}),
+        entity.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 5000}),
+    )
+
+    device.set_rgb.assert_not_awaited()
+    device.turn_on.assert_awaited_with(brightness=None, color_temp_kelvin=5000)
+
+
+async def test_turn_off_discards_waiting_turn_on() -> None:
+    """Off should win, and leave nothing behind for the next command."""
+    entity, device = _entity()
+
+    await _queue_behind_active_command(
+        entity,
+        device,
+        entity.async_turn_on(**{ATTR_HS_COLOR: (120, 40)}),
+        entity.async_turn_off(),
+    )
+
+    device.set_rgb.assert_not_awaited()
+    device.turn_off.assert_awaited_once()
+    assert entity._pending == {}

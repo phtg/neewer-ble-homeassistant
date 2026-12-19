@@ -88,7 +88,8 @@ RGB168, RGB512, RGB800 and TL120C use the Infinity-hybrid profile: standard prot
 - **RGB color control** (for supported models)
 - **Auto-discovery** via Home Assistant's Bluetooth integration
 - **Manual device entry** for devices not auto-discovered
-- **Optional persistent Bluetooth connection** for faster, more reliable commands
+- **Fast follow-up commands**: the Bluetooth connection stays open for a while after each command
+- **Availability**: a light that is unplugged or out of range shows as unavailable
 
 ## Requirements
 
@@ -136,9 +137,11 @@ Open **Settings** → **Devices & Services** → **Neewer BLE Lights**, select *
 
 - **Default brightness** used when turning on without an explicit brightness
 - **Default color temperature** used when turning on without an explicit color temperature
-- **Keep Bluetooth connection active** for faster commands and improved reliability
+- **Keep the Bluetooth connection open**: seconds the connection stays open after the last command (600 by default, 0 closes it after every command)
 
-Keeping the connection active prevents the Neewer app or another controller from connecting until Home Assistant releases it.
+While the connection is open, commands arrive faster, but the Neewer app or another controller cannot connect. Each open connection also uses a connection slot on your Bluetooth adapter or ESPHome proxy. Choose a shorter time if you have many lights and few proxies.
+
+It can take several minutes before an unplugged light shows as unavailable.
 
 ## Usage
 
@@ -223,7 +226,7 @@ Reproduce the problem, then open **Settings** → **System** → **Logs**. Remov
 - The integration controls the light over Bluetooth only; it does not use the light's Wi-Fi connection.
 - Changes made from the Neewer app or another computer are not reflected in Home Assistant. Brightness and color state in Home Assistant are optimistic and represent the most recent command Home Assistant sent.
 - Failed Bluetooth commands are reported in Home Assistant and do not update the assumed entity state.
-- A Bluetooth light generally accepts one active controller. Disconnect the Neewer app before using Home Assistant, especially when **Keep Bluetooth connection active** is enabled.
+- A Bluetooth light generally accepts one active controller. Disconnect the Neewer app before using Home Assistant. To use the app, wait until the connection closes or set **Keep the Bluetooth connection open** to 0.
 - Devices in the beta list need confirmation from owners with physical hardware.
 
 ## Removal

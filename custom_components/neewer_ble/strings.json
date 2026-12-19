@@ -41,10 +41,10 @@
         "data": {
           "default_brightness": "Default Brightness (1-100%)",
           "default_color_temp": "Default Color Temperature (Kelvin)",
-          "keep_connected": "Keep Bluetooth connection active"
+          "disconnect_after": "Keep the Bluetooth connection open (seconds)"
         },
         "data_description": {
-          "keep_connected": "Improves response time and reliability, but prevents the Neewer app from connecting while Home Assistant holds the connection."
+          "disconnect_after": "How long the connection stays open after the last command. While it is open, commands arrive faster, but the Neewer app cannot connect. Use 0 to close it after every command."
         }
       }
     }

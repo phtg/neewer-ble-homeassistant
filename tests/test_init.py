@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import CONF_ADDRESS, CONF_NAME
+from homeassistant.const import CONF_ADDRESS, CONF_NAME, EVENT_HOMEASSISTANT_STOP
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.neewer_ble import async_setup_entry
+from custom_components.neewer_ble import async_setup_entry, get_disconnect_after
 from custom_components.neewer_ble.const import DOMAIN
 
 
@@ -29,6 +29,9 @@ def _runtime_device() -> SimpleNamespace:
         brightness=100,
         color_temp_kelvin=3200,
         is_on=False,
+        is_connected=False,
+        recently_reached=True,
+        add_listener=Mock(return_value=lambda: None),
         turn_on=AsyncMock(return_value=True),
         turn_off=AsyncMock(return_value=True),
         set_rgb=AsyncMock(return_value=True),
@@ -93,6 +96,33 @@ async def test_setup_stores_runtime_data_and_unloads(hass) -> None:
     runtime_device.disconnect.assert_awaited_once()
 
 
+async def test_home_assistant_stop_closes_connection(hass) -> None:
+    """An open connection would hide the light from the next start."""
+    _entry, runtime_device = await _setup_integration(hass)
+
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await hass.async_block_till_done()
+
+    runtime_device.disconnect.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, 600),
+        ({"keep_connected": False}, 600),
+        ({"keep_connected": True}, 86400),
+        ({"disconnect_after": 0}, 0),
+        ({"keep_connected": True, "disconnect_after": 30}, 30),
+    ],
+)
+async def test_disconnect_after_respects_older_option(hass, options, expected) -> None:
+    """The on/off option from earlier betas should keep its meaning."""
+    entry = MockConfigEntry(domain=DOMAIN, options=options)
+
+    assert get_disconnect_after(entry) == expected
+
+
 async def test_setup_retries_when_device_is_not_available(hass) -> None:
     """Setup should ask Home Assistant to retry when no BLEDevice is cached."""
     entry = _config_entry()
@@ -131,9 +161,26 @@ async def test_option_update_uses_runtime_data(hass) -> None:
         options={
             "default_brightness": 55,
             "default_color_temp": 5000,
-            "keep_connected": True,
+            "disconnect_after": 120,
         },
     )
     await hass.async_block_till_done()
 
-    runtime_device.set_defaults.assert_called_once_with(55, 5000, True)
+    runtime_device.set_defaults.assert_called_once_with(55, 5000, 120)
+
+
+async def test_options_form_replaces_older_connection_option(hass) -> None:
+    """Saving the form should show the old choice and store the new option."""
+    entry, _runtime = await _setup_integration(hass)
+    hass.config_entries.async_update_entry(entry, options={"keep_connected": True})
+    await hass.async_block_till_done()
+
+    form = await hass.config_entries.options.async_init(entry.entry_id)
+    assert form["data_schema"]({})["disconnect_after"] == 86400
+
+    await hass.config_entries.options.async_configure(
+        form["flow_id"], {"disconnect_after": 300}
+    )
+    await hass.async_block_till_done()
+    assert entry.options["disconnect_after"] == 300
+    assert "keep_connected" not in entry.options

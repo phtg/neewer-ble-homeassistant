@@ -15,9 +15,10 @@ from bleak_retry_connector import establish_connection, BleakClientWithServiceCa
 
 from .const import (
     NEEWER_WRITE_CHARACTERISTIC_UUID,
-    NEEWER_NOTIFY_CHARACTERISTIC_UUID,
-    CMD_GET_POWER_STATUS,
-    CMD_GET_CHANNEL_STATUS,
+    CONNECT_TIMEOUT,
+    DEFAULT_DISCONNECT_AFTER,
+    PACKET_GAP,
+    REACHABLE_GRACE,
     SUPPORTED_MODELS,
     MAX_CONNECTION_RETRIES,
 )
@@ -42,7 +43,14 @@ INF_HSI_CMD = 0x8F     # 143 - HSI mode (NOT 0x91!)
 
 
 class NeewerLightDevice:
-    """Represents a Neewer BLE light device."""
+    """Represents a Neewer BLE light device.
+
+    The Bluetooth connection stays open for a while after a command, so the next
+    command does not have to connect again. Commands for one light never overlap.
+
+    The connection handling is based on the work of dani-carbonell in
+    darinlarimore/neewer-ble-homeassistant#12.
+    """
 
     def __init__(
         self,
@@ -50,14 +58,20 @@ class NeewerLightDevice:
         model_info: dict | None = None,
         default_brightness: int = 100,
         default_color_temp: int = 3200,
-        keep_connected: bool = False,
+        disconnect_after: int = DEFAULT_DISCONNECT_AFTER,
         ble_device_callback: Callable[[], BLEDevice | None] | None = None,
     ) -> None:
         """Initialize the Neewer light device."""
         self._ble_device = ble_device
         self._ble_device_callback = ble_device_callback
         self._client: BleakClient | None = None
-        self._lock = asyncio.Lock()
+        self._command_lock = asyncio.Lock()
+        self._disconnect_after = disconnect_after
+        self._disconnect_timer: asyncio.TimerHandle | None = None
+        self._idle_task: asyncio.Task[None] | None = None
+        self._listeners: list[Callable[[], None]] = []
+        self._last_reached: float | None = None
+        self._stopped = False
 
         # Device info
         self._address = ble_device.address
@@ -71,20 +85,13 @@ class NeewerLightDevice:
         # Default values (configurable via options)
         self._default_brightness = default_brightness
         self._default_color_temp = default_color_temp
-        self._keep_connected = keep_connected
 
         # State - initialize to defaults
         self._is_on = False
         self._brightness = default_brightness
-        self._color_temp = self._kelvin_to_internal(default_color_temp)
+        self._kelvin = self._snap_kelvin(default_color_temp)
         self._hue = 0
         self._saturation = 100
-        self._connected = False
-
-        # For status polling via notifications
-        self._notify_data: bytes | None = None
-        self._notify_event = asyncio.Event()
-        self._last_poll_success = False
 
     def _detect_model(self) -> dict:
         """Detect model info from device name.
@@ -197,14 +204,38 @@ class NeewerLightDevice:
     @property
     def color_temp_kelvin(self) -> int:
         """Return color temperature in Kelvin."""
-        min_k, max_k = self.color_temp_range
-        # Convert internal 0-100 scale to Kelvin
-        return int(min_k + (self._color_temp / 100) * (max_k - min_k))
+        return self._kelvin
 
     @property
     def is_connected(self) -> bool:
         """Return True if connected."""
-        return self._connected and self._client is not None and self._client.is_connected
+        return self._client is not None and self._client.is_connected
+
+    @property
+    def recently_reached(self) -> bool:
+        """Return True if the light was connected a moment ago."""
+        if self._last_reached is None:
+            return False
+        return asyncio.get_running_loop().time() - self._last_reached < REACHABLE_GRACE
+
+    def add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Call listener when the connection opens or closes; return a remover."""
+        self._listeners.append(listener)
+
+        def _remove() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return _remove
+
+    def _notify_listeners(self) -> None:
+        """Tell listeners that the connection opened or closed."""
+        for listener in list(self._listeners):
+            listener()
+
+    def _mark_reached(self) -> None:
+        """Remember when the light was last known to be reachable."""
+        self._last_reached = asyncio.get_running_loop().time()
 
     def _get_hardware_mac_macos(self) -> str | None:
         """Get hardware MAC address on macOS using system_profiler.
@@ -297,100 +328,157 @@ class NeewerLightDevice:
         """Add checksum byte to command."""
         return cmd + [self._calculate_checksum(cmd)]
 
-    async def connect(self) -> bool:
-        """Connect to the device using bleak-retry-connector for reliability."""
+    async def _ensure_connected(self) -> None:
+        """Connect if there is no open connection. Call with the command lock held.
+
+        Raises BleakError, TimeoutError or OSError if the light cannot be reached.
+        """
+        if self._stopped:
+            raise BleakError("the light was removed from Home Assistant")
         if self.is_connected:
-            return True
+            return
 
-        async with self._lock:
-            try:
-                _LOGGER.debug("Connecting to %s", self._address)
+        _LOGGER.debug("Connecting to %s", self._address)
+        if self._ble_device_callback is not None:
+            self._ble_device = self._ble_device_callback() or self._ble_device
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            self._client = await establish_connection(
+                BleakClientWithServiceCache,
+                self._ble_device,
+                self._name,
+                disconnected_callback=self._handle_disconnect,
+                max_attempts=MAX_CONNECTION_RETRIES,
+                ble_device_callback=self._ble_device_callback,
+            )
+        if self._stopped:
+            # Removed while connecting: fail the command, which closes the connection.
+            raise BleakError("the light was removed from Home Assistant")
+        _LOGGER.info("Connected to %s", self._name)
+        self._mark_reached()
+        self._notify_listeners()
 
-                # Use bleak-retry-connector for reliable connection
-                self._client = await establish_connection(
-                    BleakClientWithServiceCache,
-                    self._ble_device,
-                    self._name,
-                    max_attempts=MAX_CONNECTION_RETRIES,
-                    ble_device_callback=self._ble_device_callback,
-                )
-                self._connected = True
-                _LOGGER.info("Connected to %s", self._name)
-                return True
+    def _handle_disconnect(self, client: BleakClient) -> None:
+        """Handle a connection that the light or the Bluetooth link closed."""
+        if client is not self._client:
+            return
+        _LOGGER.debug("Disconnected from %s", self._name)
+        self._client = None
+        self._cancel_disconnect_timer()
+        self._mark_reached()
+        self._notify_listeners()
 
-            except BleakError as err:
-                _LOGGER.error("Failed to connect to %s: %s", self._name, err)
-                self._client = None
-                self._connected = False
-                return False
-            except Exception as err:
-                _LOGGER.error("Unexpected error connecting to %s: %s", self._name, err)
-                self._client = None
-                self._connected = False
-                return False
+    def _cancel_disconnect_timer(self) -> None:
+        """Stop the idle countdown."""
+        if self._disconnect_timer is not None:
+            self._disconnect_timer.cancel()
+            self._disconnect_timer = None
+
+    def _start_disconnect_timer(self) -> None:
+        """Close the connection once no command has come in for a while."""
+        self._cancel_disconnect_timer()
+        if self.is_connected:
+            self._disconnect_timer = asyncio.get_running_loop().call_later(
+                self._disconnect_after, self._handle_idle_timeout
+            )
+
+    def _handle_idle_timeout(self) -> None:
+        """Start closing the idle connection."""
+        self._disconnect_timer = None
+        self._idle_task = asyncio.get_running_loop().create_task(
+            self._idle_disconnect()
+        )
+
+    async def _idle_disconnect(self) -> None:
+        """Close the connection unless a command came in meanwhile."""
+        async with self._command_lock:
+            if self._disconnect_timer is None:
+                _LOGGER.debug("Closing idle connection to %s", self._name)
+                await self._close()
+
+    async def _after_command(self) -> None:
+        """Keep the connection open for a while, or close it right away when set to 0."""
+        self._mark_reached()
+        if self._disconnect_after > 0:
+            self._start_disconnect_timer()
+        else:
+            await self._close()
+
+    async def _close(self) -> None:
+        """Close the connection, if there is one."""
+        self._cancel_disconnect_timer()
+        client, self._client = self._client, None
+        if client is None:
+            return
+        self._mark_reached()
+        try:
+            # Add timeout to prevent hanging on disconnect
+            await asyncio.wait_for(client.disconnect(), timeout=5.0)
+        except TimeoutError:
+            _LOGGER.warning("Timeout disconnecting from %s, forcing cleanup", self._name)
+        except Exception as err:
+            _LOGGER.debug("Error disconnecting from %s: %s", self._name, err)
+        self._notify_listeners()
 
     async def disconnect(self) -> None:
-        """Disconnect from the device."""
-        if self._client:
-            try:
-                # Add timeout to prevent hanging on disconnect
-                await asyncio.wait_for(self._client.disconnect(), timeout=5.0)
-            except asyncio.TimeoutError:
-                _LOGGER.warning("Timeout disconnecting from %s, forcing cleanup", self._name)
-            except Exception as err:
-                _LOGGER.debug("Error disconnecting from %s: %s", self._name, err)
-            finally:
-                self._client = None
-                self._connected = False
+        """Disconnect for good, when the light is removed or reloaded."""
+        self._stopped = True
+        await self._close()
 
-    async def _send_command(self, command: list[int], keep_connected: bool = False) -> bool:
-        """Send a command to the device.
+    async def _send_packets(self, packets: list[list[int]]) -> bool:
+        """Send the packets of one command, connecting first if needed.
 
-        Args:
-            command: The command bytes to send
-            keep_connected: If True, don't disconnect after sending (for multi-command sequences)
+        An open connection that turns out to be dead is replaced once, and the whole
+        command is sent again.
         """
-        if not await self.connect():
-            return False
+        async with self._command_lock:
+            for attempt in (1, 2):
+                had_connection = self.is_connected
+                self._cancel_disconnect_timer()
+                try:
+                    await self._ensure_connected()
+                    for index, packet in enumerate(packets):
+                        if index:
+                            await asyncio.sleep(PACKET_GAP)
+                        if (client := self._client) is None:
+                            raise BleakError("connection closed")
+                        _LOGGER.info(
+                            "Sending to %s: %s (decimal: %s)",
+                            self._name,
+                            [hex(b) for b in packet],
+                            packet,
+                        )
+                        await client.write_gatt_char(
+                            NEEWER_WRITE_CHARACTERISTIC_UUID,
+                            bytes(packet),
+                            response=False,
+                        )
+                except asyncio.CancelledError:
+                    self._start_disconnect_timer()
+                    raise
+                except (BleakError, TimeoutError, OSError) as err:
+                    await self._close()
+                    if had_connection and attempt == 1:
+                        _LOGGER.debug(
+                            "Connection to %s was dead (%s), reconnecting",
+                            self._name,
+                            err,
+                        )
+                        continue
+                    _LOGGER.error(
+                        "Failed to send to %s: %s",
+                        self._name,
+                        err or type(err).__name__,
+                    )
+                    return False
+                except Exception:
+                    _LOGGER.exception("Unexpected error sending to %s", self._name)
+                    await self._close()
+                    return False
+                await self._after_command()
+                return True
+        return False
 
-        success = False
-        try:
-            _LOGGER.info(
-                "Sending to %s: %s (decimal: %s)",
-                self._name,
-                [hex(b) for b in command],
-                command,
-            )
-            await self._client.write_gatt_char(
-                NEEWER_WRITE_CHARACTERISTIC_UUID,
-                bytes(command),
-                response=False,
-            )
-            success = True
-            return True
-        except BleakError as err:
-            _LOGGER.error("Failed to send command: %s", err)
-            self._connected = False
-            return False
-        except Exception:
-            _LOGGER.exception("Unexpected error sending command to %s", self._name)
-            self._connected = False
-            return False
-        finally:
-            # Always disconnect on error, or if not keeping connected
-            if not success or not (keep_connected or self._keep_connected):
-                await self.disconnect()
-
-    async def _send_light_command(self, command: list[int]) -> bool:
-        """Send a combined CCT or HSI command, powering the light on first if needed."""
-        if self.uses_power_commands:
-            power_cmd = self._build_power_command(on=True)
-            if not await self._send_command(power_cmd, keep_connected=True):
-                return False
-            await asyncio.sleep(0.05)
-        return await self._send_command(command)
-
-    def _build_cct_command(self, brightness: int, color_temp: int) -> list[int]:
+    def _build_cct_command(self, brightness: int, temp_byte: int) -> list[int]:
         """Build a CCT (brightness + color temperature) command.
 
         From NeewerLite-Python, based on light_type:
@@ -400,29 +488,28 @@ class NeewerLightDevice:
 
         Args:
             brightness: 0-100
-            color_temp: 0-100 (internal scale, maps to kelvin range)
+            temp_byte: color temperature in hundreds of Kelvin
         """
-        temp_protocol = self._internal_to_protocol_temp(color_temp)
         gm_value = 50  # Neutral green-magenta tint
 
         if self.light_type == 1:
             # Infinity (type 1): [0x78, 0x90, 0x0B, MAC(6), 0x87, brightness, temp, GM, 0x04] + checksum
             cmd = [0x78, INF_CCT_CMD, 0x0B]
             cmd.extend(self._get_mac_bytes())
-            cmd.extend([STD_CCT_CMD, brightness, temp_protocol, gm_value, 0x04])
+            cmd.extend([STD_CCT_CMD, brightness, temp_byte, gm_value, 0x04])
         elif self.light_type == 2:
             # Infinity-hybrid (type 2): [0x78, 0x87, 0x03, brightness, temp, GM] + checksum
             # Some models expect extra trailing bytes, which also count in the length byte.
             params = [
                 brightness,
-                temp_protocol,
+                temp_byte,
                 gm_value,
                 *self._model_info.get("cct_suffix", ()),
             ]
             cmd = [0x78, STD_CCT_CMD, len(params), *params]
         else:
             # Standard (type 0): [0x78, 0x87, 0x02, brightness, temp] + checksum (no GM!)
-            cmd = [0x78, STD_CCT_CMD, 0x02, brightness, temp_protocol]
+            cmd = [0x78, STD_CCT_CMD, 0x02, brightness, temp_byte]
 
         return self._add_checksum(cmd)
 
@@ -484,7 +571,7 @@ class NeewerLightDevice:
         cmd = [0x78, STD_BRI_CMD, 0x01, brightness]
         return self._add_checksum(cmd)
 
-    def _build_temp_only_command(self, color_temp: int) -> list[int]:
+    def _build_temp_only_command(self, temp_byte: int) -> list[int]:
         """Build a color temperature-only command for old CCT lights.
 
         From NeewerLite-Python:
@@ -492,26 +579,21 @@ class NeewerLightDevice:
           where temp is the color temperature in hundreds of Kelvin
 
         Args:
-            color_temp: 0-100 (internal scale, maps to kelvin range)
+            temp_byte: color temperature in hundreds of Kelvin
         """
-        temp_protocol = self._internal_to_protocol_temp(color_temp)
-        cmd = [0x78, STD_TEMP_CMD, 0x01, temp_protocol]
+        cmd = [0x78, STD_TEMP_CMD, 0x01, temp_byte]
         return self._add_checksum(cmd)
 
-    def _internal_to_protocol_temp(self, internal: int) -> int:
-        """Convert the internal 0-100 scale to hundreds of Kelvin."""
-        return round(self._internal_to_kelvin(internal) / 100)
-
-    def _kelvin_to_internal(self, kelvin: int) -> int:
-        """Convert Kelvin to internal 0-100 scale."""
+    def _snap_kelvin(self, kelvin: int) -> int:
+        """Fit a color temperature to the light's range and its steps of 100 K."""
         min_k, max_k = self.color_temp_range
-        kelvin = max(min_k, min(max_k, kelvin))
-        return int(((kelvin - min_k) / (max_k - min_k)) * 100)
+        return round(max(min_k, min(max_k, kelvin)) / 100) * 100
 
-    def _internal_to_kelvin(self, internal: int) -> int:
-        """Convert internal 0-100 scale to Kelvin."""
-        min_k, max_k = self.color_temp_range
-        return int(min_k + (internal / 100) * (max_k - min_k))
+    def _with_power_on(self, packets: list[list[int]]) -> list[list[int]]:
+        """Put a power-on packet first for lights that need real power commands."""
+        if self.uses_power_commands:
+            return [self._build_power_command(on=True), *packets]
+        return packets
 
     async def turn_on(
         self,
@@ -521,66 +603,39 @@ class NeewerLightDevice:
         saturation: int | None = None,
     ) -> bool:
         """Turn on the light with optional parameters."""
-        new_brightness = self._brightness
-        new_color_temp = self._color_temp
-        new_hue = self._hue
-        new_saturation = self._saturation
+        # For RGB lights with hue/saturation
+        if self.supports_rgb and hue is not None:
+            return await self.set_rgb(
+                hue,
+                self._saturation if saturation is None else saturation,
+                brightness,
+            )
 
+        new_brightness = self._brightness
         if brightness is not None:
             new_brightness = max(0, min(100, brightness))
 
+        new_kelvin = self._kelvin
         if color_temp_kelvin is not None:
-            new_color_temp = self._kelvin_to_internal(color_temp_kelvin)
-
-        # For RGB lights with hue/saturation
-        if self.supports_rgb and hue is not None:
-            new_hue = max(0, min(360, hue))
-            if saturation is not None:
-                new_saturation = max(0, min(100, saturation))
-
-            cmd = self._build_hsi_command(
-                new_hue, new_saturation, new_brightness
-            )
-            success = await self._send_light_command(cmd)
-            if success:
-                self._is_on = True
-                self._brightness = new_brightness
-                self._hue = new_hue
-                self._saturation = new_saturation
-            return success
+            new_kelvin = self._snap_kelvin(color_temp_kelvin)
+        temp_byte = new_kelvin // 100
 
         # CCT mode - per NeewerLite-Python:
         # - cct_only lights (old bi-color) use separate 0x82/0x83 commands
         # - other lights use combined CCT command (format depends on light_type)
         if self.is_cct_only:
-            # Old CCT-only lights need separate brightness and temp commands
-            try:
-                if self.uses_power_commands:
-                    power_cmd = self._build_power_command(on=True)
-                    if not await self._send_command(power_cmd, keep_connected=True):
-                        return False
-                    await asyncio.sleep(0.05)
-
-                bri_cmd = self._build_brightness_only_command(new_brightness)
-                if not await self._send_command(bri_cmd, keep_connected=True):
-                    return False
-                await asyncio.sleep(0.05)  # Small delay between commands
-
-                temp_cmd = self._build_temp_only_command(new_color_temp)
-                success = await self._send_command(temp_cmd)
-            except Exception as err:
-                _LOGGER.error("Error in multi-command sequence: %s", err)
-                await self.disconnect()  # Ensure cleanup
-                return False
+            packets = [
+                self._build_brightness_only_command(new_brightness),
+                self._build_temp_only_command(temp_byte),
+            ]
         else:
-            # Standard/Infinity lights use combined CCT command
-            cmd = self._build_cct_command(new_brightness, new_color_temp)
-            success = await self._send_light_command(cmd)
+            packets = [self._build_cct_command(new_brightness, temp_byte)]
 
+        success = await self._send_packets(self._with_power_on(packets))
         if success:
             self._is_on = True
             self._brightness = new_brightness
-            self._color_temp = new_color_temp
+            self._kelvin = new_kelvin
         return success
 
     async def turn_off(self) -> bool:
@@ -597,47 +652,12 @@ class NeewerLightDevice:
             cmd = self._build_brightness_only_command(0)
         else:
             # Standard/Infinity lights use CCT command with brightness=0
-            cmd = self._build_cct_command(0, self._color_temp)
+            cmd = self._build_cct_command(0, self._kelvin // 100)
 
-        success = await self._send_command(cmd)
+        success = await self._send_packets([cmd])
         if success:
             self._is_on = False
         return success
-
-    async def set_brightness(self, brightness: int) -> bool:
-        """Set brightness (0-100)."""
-        new_brightness = max(0, min(100, brightness))
-
-        if self.is_cct_only:
-            # Old CCT-only lights use separate brightness command
-            cmd = self._build_brightness_only_command(new_brightness)
-        else:
-            # Standard/Infinity lights use combined CCT command
-            cmd = self._build_cct_command(new_brightness, self._color_temp)
-
-        success = await self._send_command(cmd)
-        if success:
-            self._brightness = new_brightness
-            self._is_on = new_brightness > 0
-        return success
-
-    async def set_color_temp(self, kelvin: int) -> bool:
-        """Set color temperature in Kelvin."""
-        new_color_temp = self._kelvin_to_internal(kelvin)
-
-        if self._is_on:
-            if self.is_cct_only:
-                # Old CCT-only lights use separate temp command
-                cmd = self._build_temp_only_command(new_color_temp)
-            else:
-                # Standard/Infinity lights use combined CCT command
-                cmd = self._build_cct_command(self._brightness, new_color_temp)
-            success = await self._send_command(cmd)
-            if not success:
-                return False
-
-        self._color_temp = new_color_temp
-        return True
 
     async def set_rgb(self, hue: int, saturation: int, brightness: int | None = None) -> bool:
         """Set RGB color using HSI values."""
@@ -651,10 +671,8 @@ class NeewerLightDevice:
         if brightness is not None:
             new_brightness = max(0, min(100, brightness))
 
-        cmd = self._build_hsi_command(
-            new_hue, new_saturation, new_brightness
-        )
-        success = await self._send_light_command(cmd)
+        cmd = self._build_hsi_command(new_hue, new_saturation, new_brightness)
+        success = await self._send_packets(self._with_power_on([cmd]))
         if success:
             self._hue = new_hue
             self._saturation = new_saturation
@@ -662,179 +680,23 @@ class NeewerLightDevice:
             self._is_on = True
         return success
 
-    def _notify_callback(self, sender: int, data: bytearray) -> None:
-        """Handle notification data from the device.
-
-        Per NeewerLite-Python, response format:
-        - First byte (data[0]) is the response type
-        - Type 1 (0x01): Channel/mode status - data[3] contains current channel
-        - Type 2 (0x02): Power status - data[3]=1 ON, data[3]=2 STANDBY
-        """
-        _LOGGER.debug("Notification from %s: %s", self._name, [hex(b) for b in data])
-        self._notify_data = bytes(data)
-        self._notify_event.set()
-
-    async def _send_command_with_response(
-        self, command: list[int], timeout: float = 2.0
-    ) -> bytes | None:
-        """Send a command and wait for notification response.
-
-        Args:
-            command: The command bytes to send
-            timeout: How long to wait for response
-
-        Returns:
-            The notification response data, or None if failed/timeout
-        """
-        if not await self.connect():
-            return None
-
-        success = False
-        try:
-            # Clear any previous notification data
-            self._notify_data = None
-            self._notify_event.clear()
-
-            # Start notifications
-            await self._client.start_notify(
-                NEEWER_NOTIFY_CHARACTERISTIC_UUID, self._notify_callback
-            )
-
-            # Send the command
-            _LOGGER.debug(
-                "Sending query to %s: %s", self._name, [hex(b) for b in command]
-            )
-            await self._client.write_gatt_char(
-                NEEWER_WRITE_CHARACTERISTIC_UUID,
-                bytes(command),
-                response=False,
-            )
-
-            # Wait for notification response
-            try:
-                await asyncio.wait_for(self._notify_event.wait(), timeout=timeout)
-                success = True
-                return self._notify_data
-            except asyncio.TimeoutError:
-                _LOGGER.debug("Timeout waiting for response from %s", self._name)
-                return None
-            finally:
-                # Stop notifications
-                try:
-                    await self._client.stop_notify(NEEWER_NOTIFY_CHARACTERISTIC_UUID)
-                except Exception:
-                    pass
-
-        except BleakError as err:
-            _LOGGER.debug("Error querying %s: %s", self._name, err)
-            self._connected = False
-            return None
-        except Exception:
-            _LOGGER.exception("Unexpected error querying %s", self._name)
-            self._connected = False
-            return None
-        finally:
-            if not success or not self._keep_connected:
-                await self.disconnect()
-
-    async def async_get_power_status(self) -> bool | None:
-        """Query the device power status.
-
-        Response format: [0x78, type, len, data..., checksum]
-        - Type 0x02 = power status
-        - Data byte: 1=ON, 2=STANDBY
-
-        Returns:
-            True if ON, False if STANDBY/OFF, None if query failed
-        """
-        response = await self._send_command_with_response(CMD_GET_POWER_STATUS)
-        if response is None or len(response) < 4:
-            _LOGGER.debug("Failed to get power status from %s", self._name)
-            return None
-
-        # Response: [0x78, type, len, data, checksum]
-        # response[1] is the type, response[3] is the power state
-        if response[0] == 0x78 and response[1] == 0x02:  # Power status response
-            power_state = response[3]
-            is_on = power_state == 1
-            _LOGGER.debug(
-                "Power status for %s: %s (raw: %d)", self._name,
-                "ON" if is_on else "STANDBY", power_state
-            )
-            return is_on
-
-        _LOGGER.debug(
-            "Unexpected response type from %s: %s", self._name, [hex(b) for b in response]
-        )
-        return None
-
-    async def async_get_channel_status(self) -> dict | None:
-        """Query the device channel/mode status.
-
-        Response format: [0x78, type, len, data..., checksum]
-        - Type 0x01 = channel/mode status
-
-        Returns:
-            Dict with channel info, or None if query failed
-        """
-        response = await self._send_command_with_response(CMD_GET_CHANNEL_STATUS)
-        if response is None or len(response) < 4:
-            _LOGGER.debug("Failed to get channel status from %s", self._name)
-            return None
-
-        # Response: [0x78, type, len, data..., checksum]
-        if response[0] == 0x78 and response[1] == 0x01:
-            channel = response[3] if len(response) > 3 else 0
-            _LOGGER.debug("Channel status for %s: channel=%d", self._name, channel)
-            return {"channel": channel, "raw": list(response)}
-
-        _LOGGER.debug(
-            "Unexpected response type from %s: %s", self._name, [hex(b) for b in response]
-        )
-        return None
-
-    async def async_update(self) -> bool:
-        """Poll the device for current state.
-
-        Returns:
-            True if update was successful, False otherwise
-        """
-        try:
-            power_status = await self.async_get_power_status()
-            if power_status is not None:
-                self._is_on = power_status
-                self._last_poll_success = True
-                _LOGGER.debug(
-                    "Updated state for %s: is_on=%s", self._name, self._is_on
-                )
-                return True
-            else:
-                self._last_poll_success = False
-                return False
-        except Exception as err:
-            _LOGGER.debug("Error polling %s: %s", self._name, err)
-            self._last_poll_success = False
-            return False
-
-    @property
-    def last_poll_success(self) -> bool:
-        """Return True if the last poll was successful."""
-        return self._last_poll_success
-
     def set_defaults(
         self,
         brightness: int,
         color_temp_kelvin: int,
-        keep_connected: bool = False,
+        disconnect_after: int = DEFAULT_DISCONNECT_AFTER,
     ) -> None:
         """Update default values (called when options change)."""
         self._default_brightness = brightness
         self._default_color_temp = color_temp_kelvin
-        self._keep_connected = keep_connected
+        self._disconnect_after = disconnect_after
+        if self._disconnect_timer is not None:
+            # Apply the new time to the connection that is open now.
+            self._start_disconnect_timer()
         _LOGGER.debug(
-            "Updated defaults for %s: brightness=%d, color_temp=%dK, keep_connected=%s",
+            "Updated defaults for %s: brightness=%d, color_temp=%dK, disconnect_after=%ds",
             self._name,
             brightness,
             color_temp_kelvin,
-            keep_connected,
+            disconnect_after,
         )

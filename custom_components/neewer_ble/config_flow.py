@@ -17,13 +17,15 @@ from homeassistant.components.bluetooth import (
 from homeassistant.const import CONF_ADDRESS, CONF_NAME
 from homeassistant.data_entry_flow import FlowResult
 
+from . import get_disconnect_after
 from .const import (
     CONF_DEFAULT_BRIGHTNESS,
     CONF_DEFAULT_COLOR_TEMP,
-    CONF_KEEP_CONNECTED,
+    CONF_DISCONNECT_AFTER,
     DEFAULT_BRIGHTNESS,
     DEFAULT_COLOR_TEMP,
     DOMAIN,
+    MAX_DISCONNECT_AFTER,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -217,9 +219,7 @@ class NeewerBLEOptionsFlow(config_entries.OptionsFlow):
         current_color_temp = self.config_entry.options.get(
             CONF_DEFAULT_COLOR_TEMP, DEFAULT_COLOR_TEMP
         )
-        current_keep_connected = self.config_entry.options.get(
-            CONF_KEEP_CONNECTED, False
-        )
+        current_disconnect_after = get_disconnect_after(self.config_entry)
 
         return self.async_show_form(
             step_id="init",
@@ -234,9 +234,11 @@ class NeewerBLEOptionsFlow(config_entries.OptionsFlow):
                         default=current_color_temp,
                     ): vol.All(vol.Coerce(int), vol.Range(min=2700, max=10000)),
                     vol.Optional(
-                        CONF_KEEP_CONNECTED,
-                        default=current_keep_connected,
-                    ): bool,
+                        CONF_DISCONNECT_AFTER,
+                        default=current_disconnect_after,
+                    ): vol.All(
+                        vol.Coerce(int), vol.Range(min=0, max=MAX_DISCONNECT_AFTER)
+                    ),
                 }
             ),
         )
