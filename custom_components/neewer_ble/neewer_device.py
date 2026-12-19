@@ -381,6 +381,15 @@ class NeewerLightDevice:
             if not success or not (keep_connected or self._keep_connected):
                 await self.disconnect()
 
+    async def _send_light_command(self, command: list[int]) -> bool:
+        """Send a combined CCT or HSI command, powering the light on first if needed."""
+        if self.uses_power_commands:
+            power_cmd = self._build_power_command(on=True)
+            if not await self._send_command(power_cmd, keep_connected=True):
+                return False
+            await asyncio.sleep(0.05)
+        return await self._send_command(command)
+
     def _build_cct_command(self, brightness: int, color_temp: int) -> list[int]:
         """Build a CCT (brightness + color temperature) command.
 
@@ -403,7 +412,14 @@ class NeewerLightDevice:
             cmd.extend([STD_CCT_CMD, brightness, temp_protocol, gm_value, 0x04])
         elif self.light_type == 2:
             # Infinity-hybrid (type 2): [0x78, 0x87, 0x03, brightness, temp, GM] + checksum
-            cmd = [0x78, STD_CCT_CMD, 0x03, brightness, temp_protocol, gm_value]
+            # Some models expect extra trailing bytes, which also count in the length byte.
+            params = [
+                brightness,
+                temp_protocol,
+                gm_value,
+                *self._model_info.get("cct_suffix", ()),
+            ]
+            cmd = [0x78, STD_CCT_CMD, len(params), *params]
         else:
             # Standard (type 0): [0x78, 0x87, 0x02, brightness, temp] + checksum (no GM!)
             cmd = [0x78, STD_CCT_CMD, 0x02, brightness, temp_protocol]
@@ -442,13 +458,14 @@ class NeewerLightDevice:
 
         From NeewerLite-Python:
         - Standard: [120, 129, 1, 1/2] + checksum (1=on, 2=off)
-        - Infinity: [120, 141, 8, MAC(6), 129, 1/0] + checksum (1=on, 0=off)
+        - Infinity: [120, 141, 8, MAC(6), 129, 1/2] + checksum (1=on, 2=off)
+          (NeewerLite-Python sends 0 for off; 2 is confirmed on an RGB1.)
         """
         if self.uses_infinity_protocol:
             # Infinity: [0x78, 0x8D, 0x08, MAC(6), 0x81, on/off] + checksum
             cmd = [0x78, INF_POWER_CMD, 0x08]
             cmd.extend(self._get_mac_bytes())
-            cmd.extend([STD_POWER_CMD, 1 if on else 0])
+            cmd.extend([STD_POWER_CMD, 1 if on else 2])
         else:
             # Standard: [0x78, 0x81, 0x01, on/off] + checksum (1=on, 2=off)
             cmd = [0x78, STD_POWER_CMD, 0x01, 1 if on else 2]
@@ -524,7 +541,7 @@ class NeewerLightDevice:
             cmd = self._build_hsi_command(
                 new_hue, new_saturation, new_brightness
             )
-            success = await self._send_command(cmd)
+            success = await self._send_light_command(cmd)
             if success:
                 self._is_on = True
                 self._brightness = new_brightness
@@ -558,7 +575,7 @@ class NeewerLightDevice:
         else:
             # Standard/Infinity lights use combined CCT command
             cmd = self._build_cct_command(new_brightness, new_color_temp)
-            success = await self._send_command(cmd)
+            success = await self._send_light_command(cmd)
 
         if success:
             self._is_on = True
@@ -567,10 +584,11 @@ class NeewerLightDevice:
         return success
 
     async def turn_off(self) -> bool:
-        """Turn off the light by setting brightness to 0.
+        """Turn off the light.
 
-        Using brightness=0 instead of power off command because the power
-        command puts some lights into deep sleep with Bluetooth disabled.
+        Most lights get brightness=0, because the power command puts some lights
+        into deep sleep with Bluetooth disabled. Models with use_power_commands
+        get the power command instead.
         """
         if self.uses_power_commands:
             cmd = self._build_power_command(on=False)
@@ -636,7 +654,7 @@ class NeewerLightDevice:
         cmd = self._build_hsi_command(
             new_hue, new_saturation, new_brightness
         )
-        success = await self._send_command(cmd)
+        success = await self._send_light_command(cmd)
         if success:
             self._hue = new_hue
             self._saturation = new_saturation

@@ -20,7 +20,7 @@ This integration supports Neewer lights that use Bluetooth for control, includin
 
 - MS60C - 65W RGB COB Light
 - RGB660 / RGB660 PRO - Panel Lights
-- RGB480 / RGB530 / RGB530 PRO - Panel Lights
+- RGB450 / RGB480 / RGB530 / RGB530 PRO - Panel Lights
 - RGB176 - Panel Light
 - RGB960 - Panel Light
 - RGB512 / RGB800 - Panel Lights
@@ -28,7 +28,6 @@ This integration supports Neewer lights that use Bluetooth for control, includin
 - SNL-1320 / SNL-660 / SNL-530 / SNL-480 - Bi-Color Panels
 - GL1 - Key Light
 - CB100C / CB300B - COB Lights
-- RGB1 - Light Wand
 - TL60 RGB - Tube Light
 
 ### Beta - Community Testing Needed
@@ -36,8 +35,12 @@ This integration supports Neewer lights that use Bluetooth for control, includin
 - **MS150B** - `MS150B-*` Bluetooth name variant
 - **AP150C** - RGB Panel Light (`NW-20240075&*`)
 - **RGB168** - RGB Panel Light
+- **MS150C** - RGB COB Light (`NW-20250031&*`), commands confirmed by an owner in [upstream #19](https://github.com/darinlarimore/neewer-ble-homeassistant/pull/19)
+- **RGB1** - Light Wand (`NW-20200015&*`), commands confirmed by an owner in [upstream #11](https://github.com/darinlarimore/neewer-ble-homeassistant/pull/11)
+- **SL90 Pro** - RGB Panel Light (`NW-20240073&*`)
+- **TL120C** - RGB Tube Light (`NW-20240047&*`), packets confirmed by an owner in [NeewerLite #124](https://github.com/keefo/NeewerLite/issues/124)
 
-The remaining beta profiles are based on published protocol implementations and manufacturer specifications, but have not yet been confirmed with physical hardware in this integration.
+Unless noted otherwise, the beta profiles are based on published protocol implementations and manufacturer specifications, but have not yet been confirmed with physical hardware in this integration.
 
 ## Supported models
 
@@ -47,8 +50,11 @@ Model capabilities from [`SUPPORTED_MODELS`](custom_components/neewer_ble/const.
 | --- | --- | --- | --- |
 | MS150B | No | 2700–6500 K | Infinity |
 | MS60C | Yes | 2700–6500 K | Infinity |
+| MS150C | Yes | 2700–6500 K | Infinity |
 | PL60C | Yes | 2500–10000 K | Infinity |
 | AP150C | Yes | 2500–10000 K | Infinity |
+| SL90 Pro | Yes | 2500–10000 K | Infinity |
+| RGB450 | Yes | 3200–5600 K | Standard |
 | RGB660 PRO | Yes | 3200–5600 K | Standard |
 | RGB660 | Yes | 3200–5600 K | Standard |
 | RGB480 | Yes | 3200–5600 K | Standard |
@@ -68,10 +74,12 @@ Model capabilities from [`SUPPORTED_MODELS`](custom_components/neewer_ble/const.
 | CB300B | No | 2700–6500 K | Infinity |
 | RGB512 | Yes | 2500–10000 K | Standard |
 | RGB800 | Yes | 2500–10000 K | Standard |
-| RGB1 | Yes | 3200–5600 K | Standard |
+| RGB1 (`NW-20200015`) | Yes | 3200–5600 K | Infinity |
+| RGB1 (other names) | Yes | 3200–5600 K | Standard |
+| TL120C | Yes | 2500–10000 K | Standard |
 | TL60 RGB | Yes | 2700–6500 K | Standard |
 
-RGB168, RGB512 and RGB800 use the Infinity-hybrid profile: standard protocol commands with an extended CCT packet that includes green-magenta adjustment.
+RGB168, RGB512, RGB800 and TL120C use the Infinity-hybrid profile: standard protocol commands with an extended CCT packet that includes green-magenta adjustment.
 
 ## Features
 
@@ -257,6 +265,8 @@ Optional fields:
 - **`use_power_commands`** (`bool`): set to `True` for models that need
   separate power-on and power-off packets rather than toggling the general
   mode byte.
+- **`cct_suffix`** (`tuple[int, ...]`): extra bytes at the end of the
+  Infinity-hybrid (`light_type` 2) white packet, for models that need them.
 
 ### Example
 

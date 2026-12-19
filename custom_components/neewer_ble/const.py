@@ -39,6 +39,10 @@ SUPPORTED_MODELS = {
     "20220035": {"name": "MS150B", "rgb": False, "cct_range": (2700, 6500), "cct_only": False, "light_type": 1},
     "20230080": {"name": "MS60C", "rgb": True, "cct_range": (2700, 6500), "cct_only": False, "light_type": 1},
 
+    # MS150C ignores the standard CCT command; Infinity confirmed on hardware by its
+    # owner in darinlarimore/neewer-ble-homeassistant#19.
+    "20250031": {"name": "MS150C", "rgb": True, "cct_range": (2700, 6500), "cct_only": False, "light_type": 1},
+
     # Infinity RGB panels
     "20220016": {
         "name": "PL60C",
@@ -64,7 +68,11 @@ SUPPORTED_MODELS = {
         "light_type": 1,
     },
 
+    # Product code 20240073: NeewerLite lists it as an Infinity SL90 (2500-10000 K).
+    "20240073": {"name": "SL90 Pro", "rgb": True, "cct_range": (2500, 10000), "cct_only": False, "light_type": 1},
+
     # RGB Panel lights - Standard protocol (type 0)
+    "RGB450": {"name": "RGB450", "rgb": True, "cct_range": (3200, 5600), "cct_only": False, "light_type": 0},
     "RGB660PRO": {"name": "RGB660 PRO", "rgb": True, "cct_range": (3200, 5600), "cct_only": False, "light_type": 0},
     "RGB660": {"name": "RGB660", "rgb": True, "cct_range": (3200, 5600), "cct_only": False, "light_type": 0},
     "RGB480": {"name": "RGB480", "rgb": True, "cct_range": (3200, 5600), "cct_only": False, "light_type": 0},
@@ -110,7 +118,32 @@ SUPPORTED_MODELS = {
     "RGB512": {"name": "RGB512", "rgb": True, "cct_range": (2500, 10000), "cct_only": False, "light_type": 2},
     "RGB800": {"name": "RGB800", "rgb": True, "cct_range": (2500, 10000), "cct_only": False, "light_type": 2},
 
+    # RGB1 light wand: advertises "NW-20200015&..." and only accepts Infinity commands.
+    # Brightness 0 leaves its LEDs lit, so it needs real power commands. Confirmed on
+    # hardware by its owner in darinlarimore/neewer-ble-homeassistant#11.
+    "20200015": {
+        "name": "RGB1",
+        "rgb": True,
+        "cct_range": (3200, 5600),
+        "cct_only": False,
+        "light_type": 1,
+        "use_power_commands": True,
+    },
+
+    # TL120C tube (product code 20240047): standard commands, with a longer CCT packet
+    # that ends in two zero bytes. Packets confirmed by an owner in keefo/NeewerLite#124.
+    "20240047": {
+        "name": "TL120C",
+        "rgb": True,
+        "cct_range": (2500, 10000),
+        "cct_only": False,
+        "light_type": 2,
+        "cct_suffix": (0, 0),
+    },
+
     # Light wands - Standard protocol
+    # The bare "RGB1" name also matches standard-protocol lights that have no entry of
+    # their own (such as RGB18 and RGB190), so it stays on the standard protocol.
     "RGB1": {"name": "RGB1", "rgb": True, "cct_range": (3200, 5600), "cct_only": False, "light_type": 0},
     "TL60": {"name": "TL60 RGB", "rgb": True, "cct_range": (2700, 6500), "cct_only": False, "light_type": 0},
 }
